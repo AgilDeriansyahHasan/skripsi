@@ -1,6 +1,6 @@
 <?php
 
-include "db.php"; //lokasi.php
+include __DIR__ . "/../db.php"; //lokasi.php
 include "notifikasi_helper.php"; // <-- TAMBAHAN: helper notifikasi
 
 header("Content-Type: application/json");

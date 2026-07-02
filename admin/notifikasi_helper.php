@@ -89,26 +89,41 @@ function kirim_notifikasi($conn, $data, $jamAntiSpam = 6)
 
 /**
  * Helper khusus: cek AQI dan kirim notifikasi kalau levelnya
- * masuk kategori "Tidak Sehat" (>150) atau lebih parah.
+ * masuk kategori "Tidak Sehat" ke atas.
  * Dipanggil dari validasi.php di dua tempat: saat fetch (action=get)
  * dan saat data dikonfirmasi valid (action=update).
+ *
+ * FIX SKALA AQI: $aqi yang dikirim dari validasi.php berasal dari
+ * OpenWeather Air Pollution API, yang pakai skala 1-5 (bukan skala
+ * US-EPA 0-500 yang dipakai monitoring_prediksi/Decision Tree).
+ * Threshold lama (>150) ditulis untuk skala US-EPA, sehingga kondisi
+ * "if ($aqi <= 150) return;" SELALU true untuk data dari validasi.php
+ * (OpenWeather max cuma 5) -- akibatnya notifikasi AQI tinggi tidak
+ * pernah terkirim sama sekali, berapapun buruknya datanya.
+ *
+ * Threshold di bawah disesuaikan ke skala OpenWeather (1-5), label
+ * dan warnanya disamakan dengan $labelAqi di laporan.php
+ * (action detail_kualitas_udara) dan warnaKategoriAqi() di
+ * laporan.dart, supaya konsisten di seluruh aplikasi:
+ *   1 = Baik, 2 = Cukup baik, 3 = Sedang, 4 = Buruk, 5 = Sangat buruk
  */
 function cek_dan_notifikasi_aqi($conn, $namaLokasi, $aqi, $sumber)
 {
     $aqi = (int) $aqi;
 
-    if ($aqi <= 150) {
-        return; // masih di bawah ambang "Tidak Sehat", tidak perlu notifikasi
+    if ($aqi <= 2) {
+        return; // "Baik" / "Cukup baik" -- masih aman, tidak perlu notifikasi
     }
 
-    if ($aqi <= 200) {
-        $kategori = "Tidak Sehat";
+    if ($aqi == 3) {
+        $kategori = "Sedang";
         $severity = "WARNING";
-    } elseif ($aqi <= 300) {
-        $kategori = "Sangat Tidak Sehat";
-        $severity = "DANGER";
+    } elseif ($aqi == 4) {
+        $kategori = "Buruk";
+        $severity = "WARNING";
     } else {
-        $kategori = "Berbahaya";
+        // aqi >= 5
+        $kategori = "Sangat Buruk";
         $severity = "DANGER";
     }
 
@@ -116,7 +131,7 @@ function cek_dan_notifikasi_aqi($conn, $namaLokasi, $aqi, $sumber)
         "tipe"        => "AQI_TINGGI",
         "severity"    => $severity,
         "judul"       => "AQI tinggi di $namaLokasi",
-        "pesan"       => "AQI di $namaLokasi mencapai $aqi ($kategori). Disarankan kelompok sensitif menghindari aktivitas luar ruangan.",
+        "pesan"       => "AQI di $namaLokasi mencapai level $aqi ($kategori). Disarankan kelompok sensitif menghindari aktivitas luar ruangan.",
         "nama_lokasi" => $namaLokasi,
         "sumber"      => $sumber,
         "data_tambahan" => ["aqi" => $aqi, "kategori" => $kategori],

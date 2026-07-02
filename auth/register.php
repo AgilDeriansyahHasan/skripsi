@@ -1,10 +1,10 @@
 <?php
 
 header("Content-Type: application/json");
-include "db.php";
+include "/../db.php";
 
-$username = $_POST['username'] ?? '';
-$email = $_POST['email'] ?? '';
+$username = trim($_POST['username'] ?? '');
+$email    = trim($_POST['email'] ?? '');
 $password = $_POST['password'] ?? '';
 
 $role = "user";
@@ -12,7 +12,7 @@ $role = "user";
 // =====================
 // VALIDASI DASAR
 // =====================
-if ($username == "" || $email == "" || $password == "") {
+if ($username === "" || $email === "" || $password === "") {
     echo json_encode([
         "status" => "failed",
         "message" => "Semua field harus diisi"
@@ -43,50 +43,49 @@ if (strlen($password) < 8) {
 }
 
 // =====================
-// CEK DUPLICATE EMAIL
+// CEK DUPLICATE EMAIL / USERNAME (pakai prepared statement, anti SQL Injection)
 // =====================
-$checkEmail = mysqli_query($conn, "SELECT * FROM users WHERE email='$email'");
-if (mysqli_num_rows($checkEmail) > 0) {
+$stmt = mysqli_prepare($conn, "SELECT id FROM users WHERE email = ? OR username = ? LIMIT 1");
+mysqli_stmt_bind_param($stmt, "ss", $email, $username);
+mysqli_stmt_execute($stmt);
+mysqli_stmt_store_result($stmt);
+
+if (mysqli_stmt_num_rows($stmt) > 0) {
     echo json_encode([
         "status" => "failed",
-        "message" => "Email sudah terdaftar"
+        "message" => "Email atau username sudah dipakai"
     ]);
+    mysqli_stmt_close($stmt);
     exit;
 }
+mysqli_stmt_close($stmt);
 
 // =====================
-// CEK DUPLICATE USERNAME
-// =====================
-$checkUsername = mysqli_query($conn, "SELECT * FROM users WHERE username='$username'");
-if (mysqli_num_rows($checkUsername) > 0) {
-    echo json_encode([
-        "status" => "failed",
-        "message" => "Username sudah dipakai"
-    ]);
-    exit;
-}
-
-// =====================
-// HASH PASSWORD
+// HASH PASSWORD (jangan pernah simpan password polos!)
 // =====================
 $hashedPassword = password_hash($password, PASSWORD_DEFAULT);
 
 // =====================
-// INSERT USER
+// INSERT USER KE TABEL `users` (pakai prepared statement)
 // =====================
-$query = mysqli_query($conn,
-    "INSERT INTO users(username,email,password,role)
-     VALUES('$username','$email','$hashedPassword','$role')"
+$stmt = mysqli_prepare(
+    $conn,
+    "INSERT INTO users (username, email, password, role, created_at) VALUES (?, ?, ?, ?, NOW())"
 );
+mysqli_stmt_bind_param($stmt, "ssss", $username, $email, $hashedPassword, $role);
+$success = mysqli_stmt_execute($stmt);
 
-if ($query) {
+if ($success) {
     echo json_encode([
-        "status" => "success",
+        "status"  => "success",
         "message" => "Register berhasil"
     ]);
 } else {
     echo json_encode([
-        "status" => "failed",
-        "message" => "Register gagal"
+        "status"  => "failed",
+        "message" => "Register gagal, coba lagi"
     ]);
 }
+
+mysqli_stmt_close($stmt);
+mysqli_close($conn);

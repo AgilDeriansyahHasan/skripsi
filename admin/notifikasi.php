@@ -1,6 +1,6 @@
 <?php
 
-include "db.php"; //notifikasi.php
+include __DIR__ . "/../db.php"; //notifikasi.php
 
 header("Content-Type: application/json");
 

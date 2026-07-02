@@ -1,8 +1,7 @@
 <?php
 
-include "db.php"; //validasi.php
+include __DIR__ . "/../db.php"; //validasi.php
 include "notifikasi_helper.php"; // <-- TAMBAHAN: helper notifikasi
-
 header("Content-Type: application/json");
 
 $action = $_POST["action"] ?? "";
@@ -255,6 +254,39 @@ if ($action == "update") {
                         "sumber"      => "validasi.php -> monitoring",
                         "data_tambahan" => ["monitoring_id" => $monitoringIdBaru],
                     ]);
+
+                    // =====================================================
+                    // CATATAN: blok "ambil histori otomatis" yang ada di versi
+                    // sebelumnya DIHAPUS karena memakai variabel $hasilHistori
+                    // yang tidak pernah didefinisikan (fungsi pemanggilnya
+                    // tidak ada / sudah dihapus). Itu menyebabkan PHP
+                    // "Warning: Undefined variable $hasilHistori" tercetak
+                    // sebagai HTML SEBELUM json_encode(), sehingga response
+                    // ke Flutter jadi "<br />..." dan gagal di-parse
+                    // (FormatException: Unexpected character at character 1).
+                    //
+                    // Kalau nanti mau menambahkan fitur ambil histori
+                    // otomatis untuk lokasi baru, buat dulu fungsinya
+                    // (misal di notifikasi_helper.php atau file baru), baru
+                    // panggil di sini dan simpan hasilnya ke variabel
+                    // sebelum dipakai. Contoh aman:
+                    //
+                    //   if (function_exists('ambil_historis_lokasi')) {
+                    //       $hasilHistori = ambil_historis_lokasi(
+                    //           $conn, $namaLokasi, $lat, $lon, $apiKey
+                    //       );
+                    //       if (($hasilHistori["status"] ?? false) !== true) {
+                    //           kirim_notifikasi($conn, [
+                    //               "tipe"     => "HISTORIS_GAGAL",
+                    //               "severity" => "INFO",
+                    //               "judul"    => "Histori awal gagal diambil otomatis",
+                    //               "pesan"    => "Lokasi \"$namaLokasi\" sudah dibuat di monitoring, tapi histori 7 hari belum berhasil diambil otomatis. Bisa diambil manual lewat tombol histori di Flutter.",
+                    //               "nama_lokasi" => $namaLokasi,
+                    //               "sumber"      => "validasi.php -> ambil_historis_lokasi",
+                    //           ]);
+                    //       }
+                    //   }
+                    // =====================================================
                 }
             }
 
