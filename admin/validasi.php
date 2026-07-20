@@ -129,9 +129,20 @@ if ($action == "update") {
     mysqli_query($conn, "UPDATE kualitas_udara SET status='$statusEsc' WHERE id='$idEsc'");
 
     // =====================================================
-    // SINKRONISASI OTOMATIS KE TABEL `monitoring` DAN `lokasi`
-    // (logika asli kamu, tidak diubah -- cuma ditambah notifikasi
-    // di titik-titik penting, ditandai komentar TAMBAHAN)
+    // PERUBAHAN LOGIKA (sebelumnya auto-sync ke tabel `monitoring`
+    // DAN `lokasi` begitu status di-set "Valid"):
+    //
+    // Sekarang status "Valid" di sini HANYA berarti "data ini sudah
+    // ditinjau admin dan siap diambil". Data belum otomatis dikirim
+    // ke tabel `lokasi`. Yang menarik data ke `lokasi` adalah
+    // tombol "Ambil Data" di halaman Lokasi, yang memanggil
+    // action=ambil_data di lokasi.php. Itu memastikan admin di
+    // halaman Lokasi yang memutuskan kapan data baru diterapkan
+    // ke lokasi, bukan otomatis begitu tervalidasi.
+    //
+    // Sync ke tabel `monitoring` TETAP otomatis seperti semula
+    // (logika asli kamu, tidak diubah), karena itu memang dipakai
+    // sebagai pipeline pemantauan otomatis, bukan data resmi lokasi.
     // =====================================================
     $syncInfo = null;
 
@@ -160,7 +171,7 @@ if ($action == "update") {
             cek_dan_notifikasi_aqi($conn, $namaLokasi, $aqi, "validasi.php (terkonfirmasi)");
 
             // -----------------------------------------------
-            // 1) SYNC KE TABEL monitoring
+            // SYNC KE TABEL monitoring (logika asli, tidak diubah)
             // -----------------------------------------------
             $syncMonitoring = null;
 
@@ -254,92 +265,26 @@ if ($action == "update") {
                         "sumber"      => "validasi.php -> monitoring",
                         "data_tambahan" => ["monitoring_id" => $monitoringIdBaru],
                     ]);
-
-                    // =====================================================
-                    // CATATAN: blok "ambil histori otomatis" yang ada di versi
-                    // sebelumnya DIHAPUS karena memakai variabel $hasilHistori
-                    // yang tidak pernah didefinisikan (fungsi pemanggilnya
-                    // tidak ada / sudah dihapus). Itu menyebabkan PHP
-                    // "Warning: Undefined variable $hasilHistori" tercetak
-                    // sebagai HTML SEBELUM json_encode(), sehingga response
-                    // ke Flutter jadi "<br />..." dan gagal di-parse
-                    // (FormatException: Unexpected character at character 1).
-                    //
-                    // Kalau nanti mau menambahkan fitur ambil histori
-                    // otomatis untuk lokasi baru, buat dulu fungsinya
-                    // (misal di notifikasi_helper.php atau file baru), baru
-                    // panggil di sini dan simpan hasilnya ke variabel
-                    // sebelum dipakai. Contoh aman:
-                    //
-                    //   if (function_exists('ambil_historis_lokasi')) {
-                    //       $hasilHistori = ambil_historis_lokasi(
-                    //           $conn, $namaLokasi, $lat, $lon, $apiKey
-                    //       );
-                    //       if (($hasilHistori["status"] ?? false) !== true) {
-                    //           kirim_notifikasi($conn, [
-                    //               "tipe"     => "HISTORIS_GAGAL",
-                    //               "severity" => "INFO",
-                    //               "judul"    => "Histori awal gagal diambil otomatis",
-                    //               "pesan"    => "Lokasi \"$namaLokasi\" sudah dibuat di monitoring, tapi histori 7 hari belum berhasil diambil otomatis. Bisa diambil manual lewat tombol histori di Flutter.",
-                    //               "nama_lokasi" => $namaLokasi,
-                    //               "sumber"      => "validasi.php -> ambil_historis_lokasi",
-                    //           ]);
-                    //       }
-                    //   }
-                    // =====================================================
                 }
             }
 
-            // -----------------------------------------------
-            // 2) SYNC KE TABEL lokasi
-            // -----------------------------------------------
-            $syncLokasi = null;
-
-            $cekLokasi = mysqli_query($conn, "SELECT id FROM lokasi WHERE nama='$namaLokasi' LIMIT 1");
-
-            if ($cekLokasi && mysqli_num_rows($cekLokasi) > 0) {
-                mysqli_query($conn, "
-                    UPDATE lokasi SET
-                        aqi             = '$aqi',
-                        pm25            = '$pm25',
-                        pm10            = '$pm10',
-                        co              = '$co',
-                        no2             = '$no2',
-                        so2             = '$so2',
-                        o3              = '$o3',
-                        update_terakhir = NOW()
-                    WHERE nama = '$namaLokasi'
-                ");
-
-                $syncLokasi = [
-                    "synced"  => true,
-                    "message" => "Data berhasil disinkronkan ke lokasi \"$namaLokasi\"",
-                ];
-            } else {
-                $syncLokasi = [
-                    "synced"  => false,
-                    "message" => "Nama lokasi \"$namaLokasi\" belum tersedia di halaman Lokasi",
-                ];
-
-                // =====================================================
-                // TAMBAHAN: sync gagal karena lokasi belum terdaftar.
-                // Ini perlu diketahui admin supaya lokasi itu didaftarkan
-                // manual -- kalau tidak, data ini akan terus gagal sync
-                // setiap kali divalidasi.
-                // =====================================================
-                kirim_notifikasi($conn, [
-                    "tipe"        => "SYNC_GAGAL",
-                    "severity"    => "INFO",
-                    "judul"       => "Lokasi belum terdaftar di halaman Lokasi",
-                    "pesan"       => "Data \"$namaLokasi\" sudah divalidasi tapi belum bisa disinkronkan karena lokasi ini belum ada di halaman Lokasi. Tambahkan lokasi ini secara manual.",
-                    "nama_lokasi" => $namaLokasi,
-                    "sumber"      => "validasi.php -> lokasi",
-                ]);
-            }
+            // =====================================================
+            // TAMBAHAN: kasih tahu admin kalau data untuk lokasi ini
+            // sudah "Valid" dan SIAP DIAMBIL lewat tombol "Ambil Data"
+            // di halaman Lokasi. Sync ke tabel `lokasi` TIDAK lagi
+            // dilakukan otomatis di sini.
+            // =====================================================
+            kirim_notifikasi($conn, [
+                "tipe"        => "DATA_SIAP_DIAMBIL",
+                "severity"    => "INFO",
+                "judul"       => "Data tervalidasi siap diambil",
+                "pesan"       => "Data untuk \"$namaLokasi\" sudah divalidasi (Valid) dan siap diambil ke halaman Lokasi lewat tombol \"Ambil Data\".",
+                "nama_lokasi" => $namaLokasi,
+                "sumber"      => "validasi.php -> lokasi (menunggu ambil manual)",
+            ]);
 
             $syncInfo = [
                 "monitoring" => $syncMonitoring,
-                "lokasi"     => $syncLokasi,
             ];
         }
     }

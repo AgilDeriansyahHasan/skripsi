@@ -1,113 +1,107 @@
 <?php
 /**
  * ====================================================================
- * user_profile.php -- PROFIL USER (VERSI DIPERBAIKI)
- * Lokasi: /user/user_profile.php
- * ====================================================================
- * Perubahan dari versi sebelumnya:
- * 1. user_id TIDAK LAGI diambil dari $_POST. Identitas user sekarang
- *    ditentukan dari token login lewat requireAuth() di auth.php.
- *    Ini menutup celah IDOR (orang lain tidak bisa lagi mengedit
- *    profil/foto/password akun orang lain hanya dengan menebak id).
- * 2. Semua query pakai prepared statement (mysqli_prepare + bind_param)
- *    alih-alih string SQL yang digabung manual.
- * 3. Upload foto sekarang divalidasi isi filenya (getimagesize), bukan
- *    cuma ekstensi nama file -- supaya file bukan-gambar yang di-rename
- *    jadi .jpg tidak lolos.
- *
- * Action:
- * - get_profile    : ambil data profil user yang sedang login
- * - update_profile : update nama, email, password (opsional)
- * - upload_foto    : upload/ganti foto profil (multipart/form-data)
+ * user_profile.php -- PROFIL USER
  * ====================================================================
  */
 
 include __DIR__ . "/../db.php";
-include __DIR__ . "/../auth.php"; // sesuaikan path sesuai lokasi auth.php kamu
 
 header("Content-Type: application/json");
 
 $action = $_POST["action"] ?? "";
 
-// =====================================================
-// HELPER: respons error singkat
-// =====================================================
 function gagal($msg) {
     echo json_encode(["status" => false, "message" => $msg]);
     exit;
 }
 
-// Semua action di bawah butuh login. Ini akan otomatis menghentikan
-// request dengan 401 kalau token tidak ada / tidak valid.
-$currentUser = requireAuth($conn);
-$userId      = (int) $currentUser["id"];
+if (!isset($_POST["user_id"]) || !is_numeric($_POST["user_id"])) {
+    gagal("user_id tidak valid");
+}
+$userId = (int) $_POST["user_id"];
+
+$baseUrl = "http://192.168.1.6/pureair_api";
 
 // =====================================================
 // GET_PROFILE
-// Tidak butuh parameter apa pun lagi -- user_id diambil dari token.
 // =====================================================
 if ($action == "get_profile") {
-    $stmt = mysqli_prepare($conn, "SELECT id, nama, email, foto, created_at FROM users WHERE id = ? LIMIT 1");
+    $stmt = mysqli_prepare($conn, "SELECT id, username, email, foto, role FROM users WHERE id = ? LIMIT 1");
     mysqli_stmt_bind_param($stmt, "i", $userId);
     mysqli_stmt_execute($stmt);
-    $r = mysqli_stmt_get_result($stmt)->fetch_assoc();
-    mysqli_stmt_close($stmt);
+    mysqli_stmt_bind_result($stmt, $id, $username, $email, $foto, $role);
 
-    if (!$r) gagal("User tidak ditemukan");
+    if (mysqli_stmt_fetch($stmt)) {  // ← hanya SATU if, bukan dua
+        $fotoUrl = $foto ? $baseUrl . "/uploads/foto_profil/" . $foto : null;
 
-    $baseUrl = (isset($_SERVER["HTTPS"]) ? "https" : "http") . "://" . $_SERVER["HTTP_HOST"];
-    $r["foto_url"] = $r["foto"] ? $baseUrl . "/uploads/foto_profil/" . $r["foto"] : null;
+        $r = [
+            "id"       => $id,
+            "username" => $username,
+            "email"    => $email,
+            "foto_url" => $fotoUrl,
+            "role"     => $role
+        ];
 
-    echo json_encode(["status" => true, "data" => $r]);
+        mysqli_stmt_close($stmt);
+        echo json_encode(["status" => true, "data" => $r]);
+    } else {
+        mysqli_stmt_close($stmt);
+        gagal("User tidak ditemukan di database");
+    }
     exit;
 }
 
 // =====================================================
 // UPDATE_PROFILE
-// Parameter POST: nama, email, password (opsional),
-//                 password_lama (wajib kalau ganti password)
-// user_id TIDAK dikirim -- diambil dari token.
 // =====================================================
 if ($action == "update_profile") {
-    $nama      = trim($_POST["nama"]  ?? "");
-    $email     = trim($_POST["email"] ?? "");
-    $passLama  = $_POST["password_lama"] ?? "";
-    $passBaru  = $_POST["password_baru"] ?? "";
+    $username = trim($_POST["username"] ?? "");
+    $email    = trim($_POST["email"] ?? "");
+    $passLama = $_POST["password_lama"] ?? "";
+    $passBaru = $_POST["password_baru"] ?? "";
 
-    if ($nama === "")  gagal("Nama tidak boleh kosong");
-    if ($email === "") gagal("Email tidak boleh kosong");
+    if ($username === "") gagal("Username tidak boleh kosong");
+    if ($email === "")    gagal("Email tidak boleh kosong");
     if (!filter_var($email, FILTER_VALIDATE_EMAIL)) gagal("Format email tidak valid");
 
-    // Ambil data lengkap user yang login (butuh kolom password untuk verifikasi)
-    $stmt = mysqli_prepare($conn, "SELECT * FROM users WHERE id = ? LIMIT 1");
+    $stmt = mysqli_prepare($conn, "SELECT password FROM users WHERE id = ? LIMIT 1");
     mysqli_stmt_bind_param($stmt, "i", $userId);
     mysqli_stmt_execute($stmt);
-    $user = mysqli_stmt_get_result($stmt)->fetch_assoc();
-    mysqli_stmt_close($stmt);
-    if (!$user) gagal("User tidak ditemukan");
+    mysqli_stmt_bind_result($stmt, $currentPasswordHash);
 
-    // Cek email tidak dipakai user lain
-    $stmt = mysqli_prepare($conn, "SELECT id FROM users WHERE email = ? AND id != ?");
-    mysqli_stmt_bind_param($stmt, "si", $email, $userId);
+    if (!mysqli_stmt_fetch($stmt)) {
+        mysqli_stmt_close($stmt);
+        gagal("User tidak ditemukan");
+    }
+    mysqli_stmt_close($stmt);
+
+    $stmt = mysqli_prepare($conn, "SELECT id FROM users WHERE (username = ? OR email = ?) AND id != ?");
+    mysqli_stmt_bind_param($stmt, "ssi", $username, $email, $userId);
     mysqli_stmt_execute($stmt);
-    if (mysqli_stmt_get_result($stmt)->num_rows > 0) gagal("Email sudah dipakai akun lain");
+    mysqli_stmt_store_result($stmt);
+    if (mysqli_stmt_num_rows($stmt) > 0) {
+        mysqli_stmt_close($stmt);
+        gagal("Username atau email sudah dipakai akun lain");
+    }
     mysqli_stmt_close($stmt);
 
     $passBaruHash = null;
     if ($passBaru !== "") {
         if ($passLama === "") gagal("Masukkan password lama untuk mengganti password");
-        if (!password_verify($passLama, $user["password"])) gagal("Password lama salah");
+        if (!password_verify($passLama, $currentPasswordHash)) gagal("Password lama salah");
         if (strlen($passBaru) < 6) gagal("Password baru minimal 6 karakter");
-        $passBaruHash = password_hash($passBaru, PASSWORD_DEFAULT);
+        $passBaruHash = password_hash($passBaru, PASSWORD_BCRYPT);
     }
 
     if ($passBaruHash !== null) {
-        $stmt = mysqli_prepare($conn, "UPDATE users SET nama = ?, email = ?, password = ? WHERE id = ?");
-        mysqli_stmt_bind_param($stmt, "sssi", $nama, $email, $passBaruHash, $userId);
+        $stmt = mysqli_prepare($conn, "UPDATE users SET username = ?, email = ?, password = ? WHERE id = ?");
+        mysqli_stmt_bind_param($stmt, "sssi", $username, $email, $passBaruHash, $userId);
     } else {
-        $stmt = mysqli_prepare($conn, "UPDATE users SET nama = ?, email = ? WHERE id = ?");
-        mysqli_stmt_bind_param($stmt, "ssi", $nama, $email, $userId);
+        $stmt = mysqli_prepare($conn, "UPDATE users SET username = ?, email = ? WHERE id = ?");
+        mysqli_stmt_bind_param($stmt, "ssi", $username, $email, $userId);
     }
+
     mysqli_stmt_execute($stmt);
     mysqli_stmt_close($stmt);
 
@@ -117,8 +111,6 @@ if ($action == "update_profile") {
 
 // =====================================================
 // UPLOAD_FOTO
-// Pakai $_FILES["foto"] (multipart/form-data)
-// user_id diambil dari token, bukan dari POST.
 // =====================================================
 if ($action == "upload_foto") {
     if (!isset($_FILES["foto"]) || $_FILES["foto"]["error"] !== UPLOAD_ERR_OK) {
@@ -132,39 +124,29 @@ if ($action == "upload_foto") {
     if (!in_array($ekstensi, $allowed)) gagal("Format foto harus JPG, PNG, atau WEBP");
     if ($file["size"] > 2 * 1024 * 1024) gagal("Ukuran foto maksimal 2 MB");
 
-    // Validasi ISI file, bukan cuma nama/ekstensinya -- getimagesize()
-    // akan gagal (return false) kalau file bukan gambar asli meski
-    // namanya di-rename jadi .jpg/.png.
     $imgInfo = @getimagesize($file["tmp_name"]);
-    if ($imgInfo === false) {
-        gagal("File yang diunggah bukan gambar yang valid");
-    }
-    $allowedMime = ["image/jpeg", "image/png", "image/webp"];
-    if (!in_array($imgInfo['mime'], $allowedMime)) {
-        gagal("Format gambar tidak didukung");
-    }
+    if ($imgInfo === false) gagal("File yang diunggah bukan gambar yang valid");
 
     $uploadDir = __DIR__ . "/../uploads/foto_profil/";
     if (!is_dir($uploadDir)) mkdir($uploadDir, 0755, true);
 
-    // Hapus foto lama kalau ada
     $stmt = mysqli_prepare($conn, "SELECT foto FROM users WHERE id = ? LIMIT 1");
     mysqli_stmt_bind_param($stmt, "i", $userId);
     mysqli_stmt_execute($stmt);
-    $rLama = mysqli_stmt_get_result($stmt)->fetch_assoc();
+    mysqli_stmt_bind_result($stmt, $fotoLama);
+    mysqli_stmt_fetch($stmt);
     mysqli_stmt_close($stmt);
 
-    if ($rLama && $rLama["foto"]) {
-        $pathLama = $uploadDir . $rLama["foto"];
+    if ($fotoLama) {
+        $pathLama = $uploadDir . $fotoLama;
         if (file_exists($pathLama)) unlink($pathLama);
     }
 
-    // Nama file unik -- tetap aman karena $userId berasal dari token, bukan input bebas
     $namaFile = "user_{$userId}_" . time() . "." . $ekstensi;
     $pathBaru = $uploadDir . $namaFile;
 
     if (!move_uploaded_file($file["tmp_name"], $pathBaru)) {
-        gagal("Gagal menyimpan foto, cek permission folder uploads/");
+        gagal("Gagal menyimpan foto, cek permission folder!");
     }
 
     $stmt = mysqli_prepare($conn, "UPDATE users SET foto = ? WHERE id = ?");
@@ -172,8 +154,7 @@ if ($action == "upload_foto") {
     mysqli_stmt_execute($stmt);
     mysqli_stmt_close($stmt);
 
-    $baseUrl = (isset($_SERVER["HTTPS"]) ? "https" : "http") . "://" . $_SERVER["HTTP_HOST"];
-    $fotoUrl = $baseUrl . "/uploads/foto_profil/" . $namaFile;
+    $fotoUrl = $baseUrl . "/uploads/foto_profil/" . $namaFile;  // ← pakai $namaFile bukan $foto
 
     echo json_encode([
         "status"    => true,

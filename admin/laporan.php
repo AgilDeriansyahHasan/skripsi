@@ -5,6 +5,7 @@
 // action = kirim                    -> kirim kategori ke laporan (tombol "Export")
 // action = get                      -> ambil semua item laporan yang aktif
 // action = detail_user              -> detail mingguan kategori "user"
+// action = detail_lokasi            -> daftar semua lokasi + status aktif/nonaktif
 // action = detail_kualitas_udara    -> ringkasan 7 hari histori 1 lokasi
 // action = detail_kualitas_udara_jam-> breakdown per jam, 1 lokasi + 1 tanggal
 // action = detail_prediksi          -> ringkasan 7 hari proyeksi 1 lokasi
@@ -16,6 +17,19 @@ header("Content-Type: application/json");
 include __DIR__ . "/../db.php";
 
 $action = $_POST['action'] ?? '';
+
+// Helper: kategori AQI skala OpenWeather (1-5), dipakai untuk data
+// dari tabel lokasi & monitoring_histori.
+function kategoriAqiOpenWeather($aqi) {
+    $labelAqi = [
+        1 => "Baik",
+        2 => "Cukup baik",
+        3 => "Sedang",
+        4 => "Buruk",
+        5 => "Sangat buruk",
+    ];
+    return $labelAqi[$aqi] ?? "Tidak diketahui";
+}
 
 // Helper: kategori AQI skala US-EPA (0-500), dipakai khusus untuk
 // data dari monitoring_prediksi -- BEDA dari skala OpenWeather (1-5)
@@ -59,8 +73,8 @@ if ($action == "kirim") {
     // sama yang dinonaktifkan -- entri lain dengan kategori sama boleh
     // tetap aktif bersamaan.
     //
-    // Untuk kategori lain ("user", dst): tetap perilaku lama, hanya
-    // boleh 1 baris aktif per kategori, ringkasan diabaikan saat cek.
+    // Untuk kategori lain ("user", "lokasi", dst): tetap perilaku lama,
+    // hanya boleh 1 baris aktif per kategori, ringkasan diabaikan saat cek.
     if ($kategori === "kualitas_udara" || $kategori === "prediksi" || $kategori === "validasi") {
         $stmt = mysqli_prepare($conn, "UPDATE laporan_items SET status = 'dibatalkan' WHERE kategori = ? AND ringkasan = ? AND status = 'aktif'");
         mysqli_stmt_bind_param($stmt, "ss", $kategori, $ringkasan);
@@ -155,6 +169,66 @@ if ($action == "detail_user") {
 }
 
 // =====================================================
+// ACTION: detail_lokasi
+// Daftar semua lokasi beserta status aktif/nonaktif dan kategori
+// kualitas udara terakhirnya (skala OpenWeather 1-5, sama seperti
+// detail_kualitas_udara). "Tidak sehat" dihitung dari lokasi AKTIF
+// dengan AQI >= 4 (Buruk / Sangat buruk).
+// =====================================================
+if ($action == "detail_lokasi") {
+    $result = mysqli_query($conn, "
+        SELECT id, nama, status, aqi, pm25, pm10, co, no2, so2, o3, update_terakhir
+        FROM lokasi
+        ORDER BY nama ASC
+    ");
+
+    $daftar = [];
+    $jumlahAktif = 0;
+    $jumlahNonaktif = 0;
+    $jumlahTidakSehat = 0;
+
+    while ($row = mysqli_fetch_assoc($result)) {
+        $status = $row["status"] ?? "nonaktif";
+        $aqi = $row["aqi"] !== null ? (int) $row["aqi"] : null;
+        $kategori = $aqi !== null ? kategoriAqiOpenWeather($aqi) : null;
+
+        if ($status === "aktif") {
+            $jumlahAktif++;
+            if ($aqi !== null && $aqi >= 4) {
+                $jumlahTidakSehat++;
+            }
+        } else {
+            $jumlahNonaktif++;
+        }
+
+        $daftar[] = [
+            "id"              => $row["id"],
+            "nama"            => $row["nama"],
+            "status"          => $status,
+            "aqi"             => $aqi,
+            "kategori"        => $kategori,
+            "pm25"            => $row["pm25"] !== null ? (float) $row["pm25"] : null,
+            "pm10"            => $row["pm10"] !== null ? (float) $row["pm10"] : null,
+            "co"              => $row["co"] !== null ? (float) $row["co"] : null,
+            "no2"             => $row["no2"] !== null ? (float) $row["no2"] : null,
+            "so2"             => $row["so2"] !== null ? (float) $row["so2"] : null,
+            "o3"              => $row["o3"] !== null ? (float) $row["o3"] : null,
+            "update_terakhir" => $row["update_terakhir"],
+        ];
+    }
+
+    echo json_encode([
+        "status"      => "success",
+        "periode"     => "Saat ini",
+        "total"       => count($daftar),
+        "aktif"       => $jumlahAktif,
+        "nonaktif"    => $jumlahNonaktif,
+        "tidak_sehat" => $jumlahTidakSehat,
+        "lokasi"      => $daftar
+    ]);
+}
+
+// =====================================================
 // ACTION: detail_kualitas_udara
 // Ringkasan 7 hari terakhir untuk 1 lokasi: tanggal, AQI
 // rata-rata harian (skala OpenWeather 1-5), dan kategorinya.
@@ -180,22 +254,13 @@ if ($action == "detail_kualitas_udara") {
         ORDER BY tanggal ASC
     ");
 
-    // label kategori AQI skala OpenWeather (1-5)
-    $labelAqi = [
-        1 => "Baik",
-        2 => "Cukup baik",
-        3 => "Sedang",
-        4 => "Buruk",
-        5 => "Sangat buruk",
-    ];
-
     $harian = [];
     while ($row = mysqli_fetch_assoc($result)) {
         $aqi = (int) $row["aqi_rata"];
         $harian[] = [
             "tanggal"  => $row["tanggal"],
             "aqi"      => $aqi,
-            "kategori" => $labelAqi[$aqi] ?? "Tidak diketahui",
+            "kategori" => kategoriAqiOpenWeather($aqi),
         ];
     }
 
@@ -244,21 +309,13 @@ if ($action == "detail_kualitas_udara_jam") {
         ORDER BY waktu ASC
     ");
 
-    $labelAqi = [
-        1 => "Baik",
-        2 => "Cukup baik",
-        3 => "Sedang",
-        4 => "Buruk",
-        5 => "Sangat buruk",
-    ];
-
     $jamJam = [];
     while ($row = mysqli_fetch_assoc($result)) {
         $aqi = (int) $row["aqi"];
         $jamJam[] = [
             "waktu"    => $row["waktu"],
             "aqi"      => $aqi,
-            "kategori" => $labelAqi[$aqi] ?? "Tidak diketahui",
+            "kategori" => kategoriAqiOpenWeather($aqi),
             "pm25"     => (float) $row["pm25"],
             "pm10"     => (float) $row["pm10"],
             "co"       => (float) $row["co"],

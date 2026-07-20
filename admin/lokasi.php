@@ -697,6 +697,188 @@ exit;
 
 
 // =====================================
+// TAMBAHAN: AMBIL DATA TERVALIDASI (tombol "Ambil Data" di Lokasi)
+//
+// Alur baru:
+//   1. validasi.php action=get   -> data OpenWeather masuk ke
+//      kualitas_udara dengan status='REVIEW'.
+//   2. validasi.php action=update -> admin ubah status jadi 'Valid'.
+//      Ini SEKARANG HANYA menandai data siap diambil, TIDAK lagi
+//      otomatis mengubah tabel `lokasi`.
+//   3. lokasi.php action=ambil_data -> admin tekan tombol "Ambil
+//      Data" di halaman Lokasi untuk lokasi tertentu. Baru di sinilah
+//      data kualitas_udara yang status='Valid' paling baru untuk
+//      lokasi itu benar-benar diterapkan ke tabel `lokasi`.
+//
+// Setelah diambil, baris di kualitas_udara ditandai status='Diambil'
+// supaya tidak tertarik dua kali oleh tombol yang sama.
+// =====================================
+
+if ($action == "ambil_data") {
+
+$id =
+$_POST["id"] ?? "";
+
+if ($id == "") {
+
+echo json_encode([
+"status"=>false,
+"message"=>"ID lokasi wajib diisi"
+]);
+
+exit;
+
+}
+
+$id =
+mysqli_real_escape_string(
+$conn,
+$id
+);
+
+$lokasiResult =
+mysqli_query(
+
+$conn,
+
+"SELECT * FROM lokasi WHERE id='$id'"
+
+);
+
+$lokasiRow =
+$lokasiResult ? mysqli_fetch_assoc($lokasiResult) : null;
+
+if (!$lokasiRow) {
+
+echo json_encode([
+"status"=>false,
+"message"=>"Lokasi tidak ditemukan"
+]);
+
+exit;
+
+}
+
+$namaLokasiEsc =
+mysqli_real_escape_string(
+$conn,
+$lokasiRow["nama"]
+);
+
+// Ambil data kualitas_udara paling baru yang statusnya 'Valid'
+// (siap diambil) untuk lokasi ini.
+$dataResult =
+mysqli_query(
+
+$conn,
+
+"
+    SELECT * FROM kualitas_udara
+    WHERE nama_lokasi='$namaLokasiEsc' AND status='Valid'
+    ORDER BY created_at DESC, id DESC
+    LIMIT 1
+"
+
+);
+
+$dataRow =
+$dataResult ? mysqli_fetch_assoc($dataResult) : null;
+
+if (!$dataRow) {
+
+echo json_encode([
+"status"=>false,
+"message"=>"Belum ada data tervalidasi (status Valid) yang siap diambil untuk lokasi \"" . $lokasiRow["nama"] . "\""
+]);
+
+exit;
+
+}
+
+$aqi  = mysqli_real_escape_string($conn, $dataRow["aqi"]  ?? 0);
+$pm25 = mysqli_real_escape_string($conn, $dataRow["pm25"] ?? 0);
+$pm10 = mysqli_real_escape_string($conn, $dataRow["pm10"] ?? 0);
+$co   = mysqli_real_escape_string($conn, $dataRow["co"]   ?? 0);
+$no2  = mysqli_real_escape_string($conn, $dataRow["no2"]  ?? 0);
+$so2  = mysqli_real_escape_string($conn, $dataRow["so2"]  ?? 0);
+$o3   = mysqli_real_escape_string($conn, $dataRow["o3"]   ?? 0);
+
+mysqli_query(
+
+$conn,
+
+"
+    UPDATE lokasi SET
+        aqi             = '$aqi',
+        pm25            = '$pm25',
+        pm10            = '$pm10',
+        co              = '$co',
+        no2             = '$no2',
+        so2             = '$so2',
+        o3              = '$o3',
+        update_terakhir = NOW()
+    WHERE id = '$id'
+"
+
+);
+
+// Tandai data di kualitas_udara sebagai sudah diambil, supaya tidak
+// tertarik lagi oleh tombol "Ambil Data" berikutnya.
+$dataId =
+mysqli_real_escape_string(
+$conn,
+$dataRow["id"]
+);
+
+mysqli_query(
+
+$conn,
+
+"UPDATE kualitas_udara SET status='Diambil' WHERE id='$dataId'"
+
+);
+
+// =====================================================
+// TAMBAHAN: catat notifikasi supaya ada jejak kapan & data mana
+// yang diterapkan ke lokasi ini lewat tombol "Ambil Data".
+// =====================================================
+kirim_notifikasi($conn, [
+    "tipe"        => "DATA_DIAMBIL",
+    "severity"    => "INFO",
+    "judul"       => "Data tervalidasi diterapkan ke lokasi",
+    "pesan"       => "Data hasil validasi (AQI $aqi) berhasil diambil dan diterapkan ke lokasi \"" . $lokasiRow["nama"] . "\".",
+    "nama_lokasi" => $lokasiRow["nama"],
+    "sumber"      => "lokasi.php (ambil_data)",
+    "data_tambahan" => ["kualitas_udara_id" => $dataId],
+]);
+
+echo json_encode([
+
+"status"=>true,
+
+"message"=>"Data berhasil diambil dan diterapkan ke lokasi \"" . $lokasiRow["nama"] . "\"",
+
+"data"=>[
+
+"aqi"=>$aqi,
+"pm25"=>$pm25,
+"pm10"=>$pm10,
+"co"=>$co,
+"no2"=>$no2,
+"so2"=>$so2,
+"o3"=>$o3
+
+]
+
+]);
+
+exit;
+
+}
+
+
+
+// =====================================
 // HAPUS LOKASI
 // =====================================
 
@@ -764,16 +946,5 @@ exit;
 
 
 
-// =====================================
-// ACTION TIDAK VALID
-// =====================================
-
-echo json_encode([
-
-"status"=>false,
-
-"message"=>"Action tidak valid"
-
-]);
 
 ?>

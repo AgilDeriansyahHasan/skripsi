@@ -1,16 +1,22 @@
 <?php
 /**
  * ====================================================================
- * prediksi.php -- FITUR PREDIKSI KUALITAS UDARA (Decision Tree)
+ * prediksi.php -- FITUR PREDIKSI KUALITAS UDARA (Random Forest, ML asli)
  * Berdiri sendiri, terpisah dari monitoring.php.
  * 7 target: aqi, pm25, pm10, co, no2, so2, o3
  * Prediksi per SLOT JAM (08, 12, 17, 20, 22) x N hari ke depan.
- * Kolom `tanggal` di monitoring_prediksi adalah DATETIME, jadi jam
- * disimpan langsung di situ (mis. 2026-07-04 08:00:00) -- tidak
- * perlu kolom jam terpisah.
+ *
+ * PERUBAHAN DARI VERSI SEBELUMNYA:
+ * Sebelumnya, training & prediksi pakai Decision Tree yang ditulis
+ * manual di PHP (bangunPohon, cariSplitTerbaik, dst). Sekarang bagian
+ * itu digantikan model ML sungguhan -- Random Forest Regressor dari
+ * scikit-learn (Python) -- dipanggil lewat prediksi_ml_helper.php.
+ * Semua logika penyusunan data per slot jam, lag1/lag2, fitur, dan
+ * skema tabel TIDAK berubah, supaya kompatibel dengan data yang sudah
+ * ada. Yang berubah hanya "otak" training & prediksinya.
  * ====================================================================
  * Action yang tersedia:
- * - latih_model       : latih ulang Decision Tree utk 7 parameter (ADMIN)
+ * - latih_model       : latih ulang Random Forest utk 7 parameter (ADMIN)
  * - jalankan_prediksi  : proyeksikan N hari x 5 slot jam ke depan (ADMIN)
  * - get_prediksi       : ambil hasil prediksi + info model tersimpan
  * - list               : daftar SEMUA lokasi dari tabel monitoring (ADMIN)
@@ -19,10 +25,20 @@
  *
  * CATATAN: tambahkan pengecekan role admin di awal masing-masing
  * 3 action di atas kalau diperlukan.
+ *
+ * PERUBAHAN SKEMA TABEL model_prediksi (jalankan sekali di database):
+ *   ALTER TABLE model_prediksi
+ *     ADD COLUMN model_path VARCHAR(255) NULL AFTER tree_json,
+ *     ADD COLUMN algoritma VARCHAR(50) NOT NULL DEFAULT 'random_forest' AFTER model_path,
+ *     MODIFY tree_json TEXT NULL;
+ * (tree_json dibiarkan ada tapi tidak dipakai lagi, supaya data lama
+ * tidak hilang / gampang rollback kalau perlu)
  * ====================================================================
  */
 
 include __DIR__ . "/../db.php";
+include __DIR__ . "/notifikasi_helper.php";
+include __DIR__ . "/prediksi_ml_helper.php"; // <-- TAMBAHAN ML: helper Random Forest
 
 header("Content-Type: application/json");
 
@@ -135,7 +151,8 @@ function susunDataPerSlot($rawRows, $jamSlotList, $toleransiMenit) {
 // =====================================================
 // HELPER: ubah deret per-slot jadi baris-baris fitur
 // (urutan_ke, hari_dalam_minggu, jam, lag1, lag2) -> target
-// 1 baris = 1 slot jam (bukan 1 hari lagi).
+// 1 baris = 1 slot jam. Fitur & target ini yang dikirim ke Python
+// untuk dilatih oleh Random Forest.
 // =====================================================
 function siapkanDataLatih($dataSlot, $target) {
     $rows = [];
@@ -157,144 +174,10 @@ function siapkanDataLatih($dataSlot, $target) {
 }
 
 // =====================================================
-// HELPER: variance sekumpulan angka (kriteria split Decision
-// Tree regresi -- split terbaik = variance gabungan kiri+kanan
-// paling kecil / variance reduction terbesar)
-// =====================================================
-function hitungVarian($values) {
-    $n = count($values);
-    if ($n === 0) return 0;
-
-    $mean  = array_sum($values) / $n;
-    $sumSq = 0;
-    foreach ($values as $v) {
-        $sumSq += ($v - $mean) ** 2;
-    }
-    return $sumSq / $n;
-}
-
-// =====================================================
-// HELPER: cari kombinasi (fitur, threshold) terbaik untuk
-// memecah node (standar CART untuk fitur numerik).
-// =====================================================
-function cariSplitTerbaik($data, $fiturList, $target) {
-    $n = count($data);
-    $terbaik = null;
-    $varianTerbaik = INF;
-
-    foreach ($fiturList as $fitur) {
-        $nilaiUnik = array_values(array_unique(array_column($data, $fitur)));
-        sort($nilaiUnik);
-
-        for ($i = 0; $i < count($nilaiUnik) - 1; $i++) {
-            $threshold = ($nilaiUnik[$i] + $nilaiUnik[$i + 1]) / 2;
-
-            $kiri  = [];
-            $kanan = [];
-            foreach ($data as $row) {
-                if ($row[$fitur] <= $threshold) {
-                    $kiri[] = $row[$target];
-                } else {
-                    $kanan[] = $row[$target];
-                }
-            }
-
-            if (empty($kiri) || empty($kanan)) continue;
-
-            $varianGabungan = (count($kiri) / $n) * hitungVarian($kiri)
-                            + (count($kanan) / $n) * hitungVarian($kanan);
-
-            if ($varianGabungan < $varianTerbaik) {
-                $varianTerbaik = $varianGabungan;
-                $terbaik = ["fitur" => $fitur, "threshold" => $threshold];
-            }
-        }
-    }
-
-    return $terbaik;
-}
-
-// =====================================================
-// HELPER: bangun Decision Tree regresi secara rekursif.
-// =====================================================
-function bangunPohon($data, $fiturList, $target, $depth = 0, $maxDepth = 4, $minSamplesSplit = 4) {
-    $nilaiTarget = array_column($data, $target);
-    $rataRata    = array_sum($nilaiTarget) / count($nilaiTarget);
-
-    if ($depth >= $maxDepth || count($data) < $minSamplesSplit || hitungVarian($nilaiTarget) < 0.0001) {
-        return ["tipe" => "daun", "nilai" => round($rataRata, 4)];
-    }
-
-    $split = cariSplitTerbaik($data, $fiturList, $target);
-    if (!$split) {
-        return ["tipe" => "daun", "nilai" => round($rataRata, 4)];
-    }
-
-    $kiriData  = [];
-    $kananData = [];
-    foreach ($data as $row) {
-        if ($row[$split["fitur"]] <= $split["threshold"]) {
-            $kiriData[] = $row;
-        } else {
-            $kananData[] = $row;
-        }
-    }
-
-    return [
-        "tipe"      => "cabang",
-        "fitur"     => $split["fitur"],
-        "threshold" => $split["threshold"],
-        "kiri"      => bangunPohon($kiriData, $fiturList, $target, $depth + 1, $maxDepth, $minSamplesSplit),
-        "kanan"     => bangunPohon($kananData, $fiturList, $target, $depth + 1, $maxDepth, $minSamplesSplit),
-    ];
-}
-
-// =====================================================
-// HELPER: telusuri pohon untuk memprediksi 1 baris fitur ($x)
-// =====================================================
-function prediksiPohon($node, $x) {
-    if ($node["tipe"] === "daun") {
-        return $node["nilai"];
-    }
-    if ($x[$node["fitur"]] <= $node["threshold"]) {
-        return prediksiPohon($node["kiri"], $x);
-    } else {
-        return prediksiPohon($node["kanan"], $x);
-    }
-}
-
-// =====================================================
-// HELPER: hitung MAPE pakai backtest.
-// =====================================================
-function hitungMapePohon($rows, $fiturList, $target, $maxDepth, $minSamplesSplit) {
-    $n = count($rows);
-    $jumlahTest = max(1, (int) round($n * 0.2));
-
-    if ($n - $jumlahTest < $minSamplesSplit) return null;
-
-    $train = array_slice($rows, 0, $n - $jumlahTest);
-    $test  = array_slice($rows, $n - $jumlahTest);
-
-    $pohon = bangunPohon($train, $fiturList, $target, 0, $maxDepth, $minSamplesSplit);
-
-    $errorPersen = [];
-    foreach ($test as $row) {
-        $prediksi = prediksiPohon($pohon, $row);
-        $aktual   = $row[$target];
-        if ($aktual != 0) {
-            $errorPersen[] = abs($aktual - $prediksi) / abs($aktual) * 100;
-        }
-    }
-
-    if (empty($errorPersen)) return null;
-    return array_sum($errorPersen) / count($errorPersen);
-}
-
-
-// =====================================================
-// LATIH_MODEL -- bangun ulang Decision Tree untuk ke-7 target
-// dari histori terbaru (dicari lewat monitoring_id), disusun per
-// SLOT JAM dulu, lalu simpan ke model_prediksi.
+// LATIH_MODEL -- kumpulkan data latih per slot jam untuk ke-7
+// target, kirim ke train_predict.py (Random Forest) lewat
+// panggil_ml_prediksi("train", ...), lalu simpan hasilnya
+// (model_path, akurasi, mape) ke tabel model_prediksi.
 // Dipanggil saat admin klik "Latih ulang".
 // =====================================================
 if ($action == "latih_model") {
@@ -323,9 +206,26 @@ if ($action == "latih_model") {
         exit;
     }
 
-    $fiturList       = ["urutan_ke", "hari_dalam_minggu", "jam", "lag1", "lag2"];
-    $maxDepth        = 4;
-    $minSamplesSplit = 4;
+    // Susun data latih untuk ke-7 target, kirim SEKALIGUS ke Python
+    // dalam satu payload supaya cuma 1x overhead start proses python.
+    $targetsPayload = [];
+    foreach ($TARGET_LIST as $target) {
+        $targetsPayload[$target] = siapkanDataLatih($dataSlot, $target);
+    }
+
+    $hasilMl = panggil_ml_prediksi("train", [
+        "monitoring_id" => $monitoringId,
+        "targets"       => $targetsPayload,
+    ]);
+
+    if (!$hasilMl["status"]) {
+        echo json_encode([
+            "status"  => false,
+            "message" => "Training ML gagal: " . ($hasilMl["message"] ?? "unknown error"),
+            "raw"     => $hasilMl["raw"] ?? null,
+        ]);
+        exit;
+    }
 
     $namaLokasiEsc = mysqli_real_escape_string($conn, $namaLokasi);
     $trainedAtWib  = (new DateTime("now", $tzWIB))->format("Y-m-d H:i:s");
@@ -333,29 +233,29 @@ if ($action == "latih_model") {
     $ringkasan = [];
 
     foreach ($TARGET_LIST as $target) {
-        $rows = siapkanDataLatih($dataSlot, $target);
+        $r = $hasilMl["ringkasan"][$target] ?? null;
 
-        $mape    = hitungMapePohon($rows, $fiturList, $target, $maxDepth, $minSamplesSplit);
-        $akurasi = $mape !== null ? round(max(0, 100 - $mape), 2) : null;
+        if (!$r || !($r["status"] ?? false)) {
+            $ringkasan[$target] = ["status" => false, "message" => $r["message"] ?? "gagal"];
+            continue;
+        }
 
-        $pohon = bangunPohon($rows, $fiturList, $target, 0, $maxDepth, $minSamplesSplit);
-
-        $treeJsonEsc   = mysqli_real_escape_string($conn, json_encode($pohon));
-        $akurasiEsc    = $akurasi ?? 0;
-        $mapeEsc       = $mape ?? 0;
-        $jumlahDataEsc = count($rows);
+        $modelPathEsc  = mysqli_real_escape_string($conn, $r["model_path"]);
+        $akurasiEsc    = $r["akurasi"] ?? 0;
+        $mapeEsc       = $r["mape"] ?? 0;
+        $jumlahDataEsc = $r["jumlah_data_latih"];
 
         mysqli_query($conn, "
             INSERT INTO model_prediksi (
-                monitoring_id, nama_lokasi, target, tree_json, max_depth, min_samples_split,
+                monitoring_id, nama_lokasi, target, model_path, algoritma,
                 mape, akurasi, jumlah_data_latih, status, trained_at
             ) VALUES (
-                $monitoringId, '$namaLokasiEsc', '$target', '$treeJsonEsc', $maxDepth, $minSamplesSplit,
+                $monitoringId, '$namaLokasiEsc', '$target', '$modelPathEsc', 'random_forest',
                 '$mapeEsc', '$akurasiEsc', '$jumlahDataEsc', 'aktif', '$trainedAtWib'
             )
             ON DUPLICATE KEY UPDATE
                 nama_lokasi = VALUES(nama_lokasi),
-                tree_json = VALUES(tree_json),
+                model_path = VALUES(model_path), algoritma = 'random_forest',
                 mape = VALUES(mape), akurasi = VALUES(akurasi),
                 jumlah_data_latih = VALUES(jumlah_data_latih),
                 status = 'aktif', trained_at = VALUES(trained_at)
@@ -363,13 +263,13 @@ if ($action == "latih_model") {
 
         $ringkasan[$target] = [
             "akurasi" => (float) $akurasiEsc,
-            "mape"    => $mape !== null ? round($mape, 2) : null,
+            "mape"    => $r["mape"],
         ];
     }
 
     echo json_encode([
         "status"  => true,
-        "message" => "Model Decision Tree berhasil dilatih ulang untuk 7 parameter (per slot jam)",
+        "message" => "Model Random Forest berhasil dilatih ulang untuk 7 parameter (per slot jam)",
         "data"    => [
             "nama_lokasi"       => $namaLokasi,
             "monitoring_id"     => $monitoringId,
@@ -383,9 +283,11 @@ if ($action == "latih_model") {
 }
 
 // =====================================================
-// JALANKAN_PREDIKSI -- pakai pohon tersimpan (dicari lewat
-// monitoring_id) untuk memproyeksikan N hari x slot jam ke depan
-// secara recursive, simpan ke monitoring_prediksi.
+// JALANKAN_PREDIKSI -- susun daftar slot masa depan (tanggal, jam,
+// hari_dalam_minggu, urutan_ke) + lag awal dari 2 slot aktual
+// terakhir, kirim ke train_predict.py (mode predict) yang melakukan
+// recursive forecasting pakai model Random Forest tersimpan, lalu
+// simpan hasilnya ke monitoring_prediksi.
 // Dipanggil saat admin klik "Jalankan prediksi".
 // =====================================================
 if ($action == "jalankan_prediksi") {
@@ -408,10 +310,10 @@ if ($action == "jalankan_prediksi") {
     $monitoringId  = (int) $monitoring["id"];
     $namaLokasiEsc = mysqli_real_escape_string($conn, $namaLokasi);
 
-    $targetList     = $TARGET_LIST;
-    $pohonPerTarget = [];
-    $akurasiAqi     = null;
+    $targetList = $TARGET_LIST;
+    $akurasiAqi = null;
 
+    // Pastikan semua model aktif tersedia dulu sebelum lanjut
     foreach ($targetList as $target) {
         $result = mysqli_query($conn, "SELECT * FROM model_prediksi WHERE monitoring_id = $monitoringId AND target = '$target' AND status = 'aktif' LIMIT 1");
         $model  = $result ? mysqli_fetch_assoc($result) : null;
@@ -420,8 +322,6 @@ if ($action == "jalankan_prediksi") {
             echo json_encode(["status" => false, "message" => "Belum ada model aktif untuk lokasi ini ($target). Latih model dulu."]);
             exit;
         }
-
-        $pohonPerTarget[$target] = json_decode($model["tree_json"], true);
         if ($target === "aqi") {
             $akurasiAqi = (float) $model["akurasi"];
         }
@@ -437,17 +337,19 @@ if ($action == "jalankan_prediksi") {
     }
 
     // lag awal diambil dari 2 slot aktual terakhir, untuk ke-7 target sekaligus
-    $lag = [];
+    $lagAwal = [];
     foreach ($targetList as $target) {
-        $lag[$target] = [
+        $lagAwal[$target] = [
             "lag1" => $dataSlot[$n - 1][$target],
             "lag2" => $dataSlot[$n - 2][$target],
         ];
     }
 
-    $hasil    = [];
+    // Susun daftar slot masa depan (tanpa menghitung prediksinya di PHP --
+    // itu dikerjakan Python secara recursive)
+    $slots    = [];
     $urutanKe = $n - 1; // dilanjutkan dari urutan_ke terakhir data aktual
-    $slotKe   = 0;      // index slot ke berapa sejak prediksi dimulai (buat confidence)
+    $slotKe   = 0;
 
     for ($h = 1; $h <= $jumlahHariPrediksi; $h++) {
         foreach ($JAM_SLOT_LIST as $jamSlot) {
@@ -458,78 +360,99 @@ if ($action == "jalankan_prediksi") {
             $tanggal->modify("+$h day");
             $tanggal->setTime($jamSlot, 0, 0);
 
-            $tanggalStr      = $tanggal->format("Y-m-d H:i:s");
-            $hariDalamMinggu = (int) $tanggal->format("N");
-
-            $prediksiSlotIni = [];
-
-            foreach ($targetList as $target) {
-                $fitur = [
-                    "urutan_ke"         => $urutanKe,
-                    "hari_dalam_minggu" => $hariDalamMinggu,
-                    "jam"               => $jamSlot,
-                    "lag1"              => $lag[$target]["lag1"],
-                    "lag2"              => $lag[$target]["lag2"],
-                ];
-
-                $nilaiPrediksi = max(0, prediksiPohon($pohonPerTarget[$target], $fitur));
-                $prediksiSlotIni[$target] = round($nilaiPrediksi, 4);
-
-                // geser lag buat slot berikutnya (recursive forecasting)
-                $lag[$target]["lag2"] = $lag[$target]["lag1"];
-                $lag[$target]["lag1"] = $nilaiPrediksi;
-            }
-
-            // confidence turun per slot (bukan per hari lagi), berdasarkan akurasi model AQI
-            $confidence = max(40, ($akurasiAqi ?? 70) - ($slotKe * 1.5));
-            $confEsc    = round($confidence, 1);
-
-            $aqiEsc  = round($prediksiSlotIni["aqi"], 1);
-            $pm25Esc = $prediksiSlotIni["pm25"];
-            $pm10Esc = $prediksiSlotIni["pm10"];
-            $coEsc   = $prediksiSlotIni["co"];
-            $no2Esc  = $prediksiSlotIni["no2"];
-            $so2Esc  = $prediksiSlotIni["so2"];
-            $o3Esc   = $prediksiSlotIni["o3"];
-
-            mysqli_query($conn, "
-                INSERT INTO monitoring_prediksi (
-                    monitoring_id, nama_lokasi, tanggal,
-                    aqi_prediksi, pm25_prediksi, pm10_prediksi,
-                    co_prediksi, no2_prediksi, so2_prediksi, o3_prediksi,
-                    confidence
-                ) VALUES (
-                    $monitoringId, '$namaLokasiEsc', '$tanggalStr',
-                    '$aqiEsc', '$pm25Esc', '$pm10Esc',
-                    '$coEsc', '$no2Esc', '$so2Esc', '$o3Esc',
-                    '$confEsc'
-                )
-                ON DUPLICATE KEY UPDATE
-                    nama_lokasi   = VALUES(nama_lokasi),
-                    aqi_prediksi  = VALUES(aqi_prediksi),
-                    pm25_prediksi = VALUES(pm25_prediksi),
-                    pm10_prediksi = VALUES(pm10_prediksi),
-                    co_prediksi   = VALUES(co_prediksi),
-                    no2_prediksi  = VALUES(no2_prediksi),
-                    so2_prediksi  = VALUES(so2_prediksi),
-                    o3_prediksi   = VALUES(o3_prediksi),
-                    confidence    = VALUES(confidence)
-            ");
-
-            $hasil[] = [
-                "tanggal"       => $tanggalStr,
-                "jam"           => $jamSlot,
-                "aqi_prediksi"  => $aqiEsc,
-                "pm25_prediksi" => $pm25Esc,
-                "pm10_prediksi" => $pm10Esc,
-                "co_prediksi"   => $coEsc,
-                "no2_prediksi"  => $no2Esc,
-                "so2_prediksi"  => $so2Esc,
-                "o3_prediksi"   => $o3Esc,
-                "confidence"    => $confEsc,
+            $slots[] = [
+                "tanggal"           => $tanggal->format("Y-m-d H:i:s"),
+                "jam"               => $jamSlot,
+                "hari_dalam_minggu" => (int) $tanggal->format("N"),
+                "urutan_ke"         => $urutanKe,
+                "slot_ke"           => $slotKe,
             ];
         }
     }
+
+    $hasilMl = panggil_ml_prediksi("predict", [
+        "monitoring_id" => $monitoringId,
+        "targets"       => $targetList,
+        "slots"         => $slots,
+        "lag_awal"      => $lagAwal,
+        "akurasi_aqi"   => $akurasiAqi,
+    ]);
+
+    if (!$hasilMl["status"]) {
+        echo json_encode([
+            "status"  => false,
+            "message" => "Prediksi ML gagal: " . ($hasilMl["message"] ?? "unknown error"),
+            "raw"     => $hasilMl["raw"] ?? null,
+        ]);
+        exit;
+    }
+
+    $hasil = $hasilMl["data"];
+
+    // Simpan hasil prediksi ke monitoring_prediksi
+    foreach ($hasil as $row) {
+        $tanggalEsc = mysqli_real_escape_string($conn, $row["tanggal"]);
+        $aqiEsc     = mysqli_real_escape_string($conn, $row["aqi_prediksi"]);
+        $pm25Esc    = mysqli_real_escape_string($conn, $row["pm25_prediksi"]);
+        $pm10Esc    = mysqli_real_escape_string($conn, $row["pm10_prediksi"]);
+        $coEsc      = mysqli_real_escape_string($conn, $row["co_prediksi"]);
+        $no2Esc     = mysqli_real_escape_string($conn, $row["no2_prediksi"]);
+        $so2Esc     = mysqli_real_escape_string($conn, $row["so2_prediksi"]);
+        $o3Esc      = mysqli_real_escape_string($conn, $row["o3_prediksi"]);
+        $confEsc    = mysqli_real_escape_string($conn, $row["confidence"]);
+
+        mysqli_query($conn, "
+            INSERT INTO monitoring_prediksi (
+                monitoring_id, nama_lokasi, tanggal,
+                aqi_prediksi, pm25_prediksi, pm10_prediksi,
+                co_prediksi, no2_prediksi, so2_prediksi, o3_prediksi,
+                confidence
+            ) VALUES (
+                $monitoringId, '$namaLokasiEsc', '$tanggalEsc',
+                '$aqiEsc', '$pm25Esc', '$pm10Esc',
+                '$coEsc', '$no2Esc', '$so2Esc', '$o3Esc',
+                '$confEsc'
+            )
+            ON DUPLICATE KEY UPDATE
+                nama_lokasi   = VALUES(nama_lokasi),
+                aqi_prediksi  = VALUES(aqi_prediksi),
+                pm25_prediksi = VALUES(pm25_prediksi),
+                pm10_prediksi = VALUES(pm10_prediksi),
+                co_prediksi   = VALUES(co_prediksi),
+                no2_prediksi  = VALUES(no2_prediksi),
+                so2_prediksi  = VALUES(so2_prediksi),
+                o3_prediksi   = VALUES(o3_prediksi),
+                confidence    = VALUES(confidence)
+        ");
+    }
+
+    // ===== KIRIM NOTIFIKASI: prediksi selesai dijalankan =====
+    $aqiTertinggi = !empty($hasil) ? max(array_column($hasil, "aqi_prediksi")) : null;
+
+    kirim_notifikasi($conn, [
+        "tipe"        => "PREDIKSI_SELESAI",
+        "severity"    => "INFO",
+        "judul"       => "Prediksi kualitas udara selesai - $namaLokasi",
+        "pesan"       => "Prediksi kualitas udara untuk $namaLokasi berhasil dijalankan "
+                        . "($jumlahHariPrediksi hari x " . count($JAM_SLOT_LIST) . " slot jam: "
+                        . implode(", ", $JAM_SLOT_LIST) . "). "
+                        . "Parameter yang diprediksi: " . implode(", ", $targetList) . ".",
+        "nama_lokasi" => $namaLokasi,
+        "sumber"      => "prediksi.php",
+        "data_tambahan" => [
+            "jumlah_hari"    => $jumlahHariPrediksi,
+            "jam_slot"       => $JAM_SLOT_LIST,
+            "monitoring_id"  => $monitoringId,
+            "akurasi_aqi"    => $akurasiAqi,
+            "aqi_tertinggi"  => $aqiTertinggi,
+        ],
+    ], 1);
+
+    // (opsional) kalau ingin sekaligus memberi notifikasi WARNING/DANGER
+    // saat hasil prediksi menunjukkan AQI tinggi, aktifkan baris berikut:
+    // if ($aqiTertinggi !== null) {
+    //     cek_dan_notifikasi_aqi($conn, $namaLokasi, $aqiTertinggi, "prediksi.php");
+    // }
 
     echo json_encode([
         "status"  => true,
@@ -558,7 +481,7 @@ if ($action == "get_prediksi") {
     }
     $monitoringId = (int) $monitoring["id"];
 
-    $resultModel = mysqli_query($conn, "SELECT target, mape, akurasi, jumlah_data_latih, status, trained_at FROM model_prediksi WHERE monitoring_id = $monitoringId");
+    $resultModel = mysqli_query($conn, "SELECT target, algoritma, mape, akurasi, jumlah_data_latih, status, trained_at FROM model_prediksi WHERE monitoring_id = $monitoringId");
     $modelPerTarget = [];
     while ($r = mysqli_fetch_assoc($resultModel)) {
         $modelPerTarget[$r["target"]] = $r;
@@ -585,9 +508,6 @@ if ($action == "get_prediksi") {
 
 // =====================================================
 // LIST -- daftar SEMUA lokasi dari tabel monitoring (ADMIN).
-// Dipakai di sisi admin (mis. utk dropdown latih_model /
-// jalankan_prediksi), karena admin perlu bisa memilih lokasi
-// yang BELUM punya model/prediksi sama sekali juga.
 // =====================================================
 if ($action == "list") {
     $q = mysqli_query($conn, "SELECT * FROM monitoring ORDER BY nama_lokasi ASC");
@@ -601,9 +521,6 @@ if ($action == "list") {
 
 // =====================================================
 // LIST_USER -- daftar lokasi utk dropdown di sisi USER.
-// Hanya lokasi yang SUDAH punya hasil prediksi (ada baris
-// di monitoring_prediksi), supaya user tidak bisa memilih
-// lokasi yang hasilnya pasti kosong.
 // =====================================================
 if ($action == "list_user") {
     $q = mysqli_query($conn, "SELECT DISTINCT nama_lokasi FROM monitoring_prediksi ORDER BY nama_lokasi ASC");

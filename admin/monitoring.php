@@ -1,7 +1,7 @@
 <?php
 
 include __DIR__ . "/../db.php";
-include "notifikasi_helper.php"; // pastikan fungsi kirim_notifikasi() ada di sini
+include "notifikasi_helper.php"; // pastikan fungsi kirim_notifikasi() & cek_dan_notifikasi_aqi() ada di sini
 
 header("Content-Type: application/json");
 
@@ -144,8 +144,13 @@ if ($action == "list_riwayat") {
 }
 
 // =====================================================
-// AMBIL_HISTORIS -- fetch 7 hari dari OpenWeather History API,
-// simpan ke monitoring_histori, lalu balikan hasil gabungan dari DB
+// AMBIL_HISTORIS -- fetch 14 hari (2 minggu) dari OpenWeather
+// History API, simpan ke monitoring_histori, lalu balikan hasil
+// gabungan dari DB.
+//
+// PERUBAHAN: sebelumnya 7 hari, sekarang 14 hari (2 minggu), supaya
+// data historis yang terkumpul lebih memadai untuk training model
+// prediksi (butuh tiap hari-dalam-minggu terwakili lebih dari 1x).
 // =====================================================
 if ($action == "ambil_historis") {
     $namaLokasi = trim($_POST["nama_lokasi"] ?? "");
@@ -190,7 +195,7 @@ if ($action == "ambil_historis") {
         mysqli_query($conn, "UPDATE monitoring SET latitude='$latEsc', longitude='$lonEsc' WHERE id='{$monitoring['id']}'");
     }
 
-    $jumlahHari      = 7;
+    $jumlahHari      = 14; // <-- PERUBAHAN: dari 7 jadi 14 hari (2 minggu)
     $targetWaktuList = [];
 
     for ($h = $jumlahHari; $h >= 1; $h--) {
@@ -236,7 +241,8 @@ if ($action == "ambil_historis") {
         $apiByTs[$item["dt"]] = $item;
     }
 
-    $tersimpan = 0;
+    $tersimpan    = 0;
+    $aqiTertinggi = 0; // dipakai untuk notifikasi AQI setelah loop selesai
 
     foreach ($targetWaktuList as $target) {
         $targetTs        = $target["utc_ts"];
@@ -255,6 +261,7 @@ if ($action == "ambil_historis") {
 
         $comp = $itemTerdekat["components"];
         $aqi  = $itemTerdekat["main"]["aqi"] ?? 0;
+        $aqiTertinggi = max($aqiTertinggi, (int) $aqi);
 
         simpanHistori($conn, $monitoring["id"], $namaLokasi, $target["wib"], $comp, $aqi);
         $tersimpan++;
@@ -265,8 +272,22 @@ if ($action == "ambil_historis") {
         exit;
     }
 
+    // ===== NOTIFIKASI: histori berhasil diambil =====
+    kirim_notifikasi($conn, [
+        "tipe"        => "HISTORIS_DIAMBIL",
+        "severity"    => "INFO",
+        "judul"       => "Histori kualitas udara diperbarui",
+        "pesan"       => "Data histori 14 hari (2 minggu) untuk $namaLokasi berhasil diambil ($tersimpan slot).",
+        "nama_lokasi" => $namaLokasi,
+        "sumber"      => "monitoring.php - ambil_historis",
+        "data_tambahan" => ["jumlah_hari" => $jumlahHari, "jumlah_slot" => $tersimpan, "aqi_tertinggi" => $aqiTertinggi],
+    ], 1); // anti-spam 1 jam, karena aksi ini biasanya dipicu manual dari halaman lokasi
+
+    // ===== NOTIFIKASI: cek kalau AQI tertinggi selama 14 hari masuk kategori buruk =====
+    cek_dan_notifikasi_aqi($conn, $namaLokasi, $aqiTertinggi, "monitoring.php - ambil_historis");
+
     $hasil = getRiwayatByNama($conn, $namaLokasi);
-    echo json_encode(["status" => true, "message" => "Histori berhasil diambil ($tersimpan slot)", "data" => $hasil]);
+    echo json_encode(["status" => true, "message" => "Histori berhasil diambil ($tersimpan slot dari $jumlahHari hari)", "data" => $hasil]);
     exit;
 }
 
@@ -355,6 +376,20 @@ if ($action == "refresh") {
             updated_at = NOW()
         WHERE id = '{$monitoring['id']}'
     ");
+
+    // ===== NOTIFIKASI: data terkini berhasil diperbarui =====
+    kirim_notifikasi($conn, [
+        "tipe"        => "DATA_TERKINI_DIPERBARUI",
+        "severity"    => "INFO",
+        "judul"       => "Data kualitas udara terkini diperbarui",
+        "pesan"       => "Data terkini untuk $namaLokasi berhasil diperbarui (AQI: $aqi).",
+        "nama_lokasi" => $namaLokasi,
+        "sumber"      => "monitoring.php - refresh",
+        "data_tambahan" => ["aqi" => $aqi],
+    ], 1); // anti-spam 1 jam, supaya tidak numpuk meski refresh dipanggil tiap 10 menit
+
+    // ===== NOTIFIKASI: cek kalau AQI terkini masuk kategori buruk =====
+    cek_dan_notifikasi_aqi($conn, $namaLokasi, $aqi, "monitoring.php - refresh");
 
     $hasil = getRiwayatByNama($conn, $namaLokasi);
     echo json_encode([
