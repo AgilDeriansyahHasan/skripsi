@@ -1,17 +1,4 @@
-<?php //laporan.php
-// Satu file untuk semua kebutuhan fitur Laporan, dibedakan lewat
-// parameter "action" (sama seperti pola di users.php).
-//
-// action = kirim                    -> kirim kategori ke laporan (tombol "Export")
-// action = get                      -> ambil semua item laporan yang aktif
-// action = detail_user              -> detail mingguan kategori "user"
-// action = detail_lokasi            -> daftar semua lokasi + status aktif/nonaktif
-// action = detail_kualitas_udara    -> ringkasan 7 hari histori 1 lokasi
-// action = detail_kualitas_udara_jam-> breakdown per jam, 1 lokasi + 1 tanggal
-// action = detail_prediksi          -> ringkasan 7 hari proyeksi 1 lokasi
-// action = detail_prediksi_jam      -> breakdown per slot jam proyeksi
-// action = detail_validasi          -> detail 1 baris data kualitas_udara
-//                                       (sumber halaman Validasi)
+<?php
 
 header("Content-Type: application/json");
 include __DIR__ . "/../db.php";
@@ -85,7 +72,6 @@ if ($action == "kirim") {
     mysqli_stmt_execute($stmt);
     mysqli_stmt_close($stmt);
 
-    // insert baris baru sebagai aktif
     $stmt = mysqli_prepare(
         $conn,
         "INSERT INTO laporan_items (kategori, dikirim_oleh, ringkasan) VALUES (?, ?, ?)"
